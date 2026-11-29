@@ -142,7 +142,7 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "### Released $TAG from ${GITHUB_REF#refs/heads/} @ ${GITHUB_SHA::7}: $url" >> "$GITHUB_STEP_SUMMARY"
 
-      # Repo -> its image tag key in helm's v3/envs/dev.yaml. A repo not listed still gets its dev
+      # Repo -> its image tag key in helm's deploy/envs/dev.yaml. A repo not listed still gets its dev
       # image built; there's just no deploy PR.
       - name: Check this repo runs on dev
         id: dev
@@ -152,7 +152,7 @@ jobs:
         run: |
           set -euo pipefail
           key=$(echo "$DEV_KEYS" | jq -r --arg r "${GITHUB_REPOSITORY#*/}" '.[$r] // empty')
-          [ -n "$key" ] || echo "::notice::${GITHUB_REPOSITORY#*/} isn't on dev (no tag in helm v3/envs/dev.yaml): building the dev image only, no deploy PR."
+          [ -n "$key" ] || echo "::notice::${GITHUB_REPOSITORY#*/} isn't on dev (no tag in helm deploy/envs/dev.yaml): building the dev image only, no deploy PR."
           echo "key=$key" >> "$GITHUB_OUTPUT"
 
       - name: Tag the dev build

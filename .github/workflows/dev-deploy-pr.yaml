@@ -1,6 +1,6 @@
 name: Dev deploy PR
 
-# Points one image tag in v3/envs/dev.yaml at a freshly built dev image. All dev builds go into
+# Points one image tag in helm's dev env file at a freshly built dev image. All dev builds go into
 # one open helm PR (label dev-deploy) until someone merges it, then Syncs in Argo.
 # Called by release-please.yaml (Run workflow from develop) and by repos with their own dev build.
 
@@ -8,7 +8,7 @@ on:
   workflow_call:
     inputs:
       key:
-        description: Image tag key under tags in v3/envs/dev.yaml, e.g. pipeliner or attendeeAdapter.
+        description: Image tag key under tags in helm's deploy/envs/dev.yaml, e.g. pipeliner or attendeeAdapter.
         type: string
         required: true
       tag:
@@ -43,10 +43,19 @@ jobs:
           SOURCE_TOKEN: ${{ github.token }}
           KEY: ${{ inputs.key }}
           TAG: ${{ inputs.tag }}
-          FILE: v3/envs/dev.yaml
           LABEL: dev-deploy
         run: |
           set -euo pipefail
+          # deploy/envs/dev.yaml since the helm reorg (CYVD-3423); v3/envs/dev.yaml on refs from before it.
+          env_file() {
+            if gh api "repos/Cyvore/helm/contents/deploy/envs/dev.yaml?ref=$1" --silent 2>"$RUNNER_TEMP/err"; then
+              echo deploy/envs/dev.yaml
+            elif grep -q 'HTTP 404' "$RUNNER_TEMP/err"; then
+              echo v3/envs/dev.yaml
+            else
+              cat "$RUNNER_TEMP/err" >&2; return 1
+            fi
+          }
           repo="${GITHUB_REPOSITORY#*/}"
           # The helm Jira check needs a key: take the one on the commit being deployed.
           ticket=$(GH_TOKEN="$SOURCE_TOKEN" gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq .commit.message 2>/dev/null \
@@ -65,6 +74,8 @@ jobs:
               -f sha="$(gh api repos/Cyvore/helm/git/ref/heads/main --jq .object.sha)" --silent
           fi
 
+          FILE=$(env_file "$branch")
+
           # Builds from different repos can land at once: a stale sha gets a 409, so re-read and retry.
           for i in 1 2 3 4 5; do
             cur=$(gh api "repos/Cyvore/helm/contents/$FILE?ref=$branch")
@@ -79,7 +90,7 @@ jobs:
           done
 
           # Title and body list every tag this PR changes vs main.
-          tags_of() { gh api "repos/Cyvore/helm/contents/$FILE?ref=$1" --jq .content | base64 -d \
+          tags_of() { gh api "repos/Cyvore/helm/contents/$(env_file "$1")?ref=$1" --jq .content | base64 -d \
             | sed -n '/^tags:/,/^[^ ]/p' | sed -nE 's|^  ([A-Za-z]+): "([^"]*)".*|\1 \2|p'; }
           changes=$(join <(tags_of main | sort) <(tags_of "$branch" | sort) | awk '$2 != $3')
           [ -n "$changes" ] || changes="${KEY} - ${TAG}"
