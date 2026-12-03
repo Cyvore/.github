@@ -50,6 +50,10 @@ runs:
         # Pull on the host so both scanners read it from the daemon with the caller's registry auth.
         docker pull -q --platform linux/amd64 "$IMAGE" >/dev/null || scan_failed "pull failed"
         sock=(-v /var/run/docker.sock:/var/run/docker.sock)
+        # Docker Hub token fetches fail now and then when many jobs start together.
+        for s in "$TRIVY" "$GRYPE"; do
+          for i in 1 2 3; do docker pull -q "$s" >/dev/null && break; [ $i = 3 ] && scan_failed "could not pull scanner $s"; sleep $((i * 15)); done
+        done
         # Mirrors first: many parallel jobs hitting ghcr.io for the DB get rate-limited.
         docker run --rm "${sock[@]}" "$TRIVY" image --quiet --scanners vuln --format json --timeout 15m \
           --db-repository mirror.gcr.io/aquasec/trivy-db:2,public.ecr.aws/aquasecurity/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2 \
