@@ -31,14 +31,30 @@ runs:
         GRYPE: anchore/grype@sha256:6b06708b036f74b2cd70e94b706b4586af96d1932e6ac46255940b2e39dd44a9   # v0.121.1
       run: |
         set -euo pipefail
+        case "$FAIL_ON" in
+          never|critical-high) ;;
+          *) echo "::error::fail-on must be 'never' or 'critical-high', got '$FAIL_ON'"; exit 1 ;;
+        esac
         out="$RUNNER_TEMP/image-scan/$(echo "$IMAGE" | tr '/:@' '___')"
         mkdir -p "$out"
 
+        # A gate must not pass an image it could not scan; report-only still hands the caller a result.
+        scan_failed() {
+          echo "::error::$IMAGE: $1"
+          [ "$FAIL_ON" = critical-high ] && exit 1
+          echo "### \`$IMAGE\`: **$1, no result**" >> "$GITHUB_STEP_SUMMARY"
+          echo "result=$(jq -nc --arg image "$IMAGE" --arg e "$1" '{image: $image, error: $e}')" >> "$GITHUB_OUTPUT"
+          exit 0
+        }
+
         # Pull on the host so both scanners read it from the daemon with the caller's registry auth.
-        docker pull -q --platform linux/amd64 "$IMAGE" >/dev/null
+        docker pull -q --platform linux/amd64 "$IMAGE" >/dev/null || scan_failed "pull failed"
         sock=(-v /var/run/docker.sock:/var/run/docker.sock)
-        docker run --rm "${sock[@]}" "$TRIVY" image --quiet --scanners vuln --format json "$IMAGE" > "$out/trivy.json"
-        docker run --rm "${sock[@]}" "$GRYPE" "docker:$IMAGE" -o json -q > "$out/grype.json"
+        # Mirrors first: many parallel jobs hitting ghcr.io for the DB get rate-limited.
+        docker run --rm "${sock[@]}" "$TRIVY" image --quiet --scanners vuln --format json --timeout 15m \
+          --db-repository mirror.gcr.io/aquasec/trivy-db:2,public.ecr.aws/aquasecurity/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2 \
+          "$IMAGE" > "$out/trivy.json" || scan_failed "trivy failed"
+        docker run --rm "${sock[@]}" "$GRYPE" "docker:$IMAGE" -o json -q > "$out/grype.json" || scan_failed "grype failed"
 
         # Scanners miss a Node.js copied in from an official node image, so ask the binary itself.
         node=$(docker run --rm --platform linux/amd64 --entrypoint sh "$IMAGE" -c 'command -v node >/dev/null && node -v || true' 2>/dev/null || true)
