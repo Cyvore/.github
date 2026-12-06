@@ -12,6 +12,10 @@ inputs:
     description: "never (report only) | critical-high: fail on a fixable critical/high finding or an end-of-life OS"
     required: false
     default: never
+  summary:
+    description: "true | false: write the findings table to the job summary. Turn off when a caller scans many images and reports once."
+    required: false
+    default: "true"
 
 outputs:
   result:
@@ -26,11 +30,14 @@ runs:
       env:
         IMAGE: ${{ inputs.image }}
         FAIL_ON: ${{ inputs.fail-on }}
+        SUMMARY: ${{ inputs.summary }}
         # Pinned by digest: trivy-action tags were hijacked in March 2026.
         TRIVY: aquasec/trivy@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c   # 0.76.1
         GRYPE: anchore/grype@sha256:6b06708b036f74b2cd70e94b706b4586af96d1932e6ac46255940b2e39dd44a9   # v0.121.1
       run: |
         set -euo pipefail
+        summary_file=$GITHUB_STEP_SUMMARY
+        [ "$SUMMARY" = true ] || summary_file=/dev/null
         case "$FAIL_ON" in
           never|critical-high) ;;
           *) echo "::error::fail-on must be 'never' or 'critical-high', got '$FAIL_ON'"; exit 1 ;;
@@ -42,7 +49,7 @@ runs:
         scan_failed() {
           echo "::error::$IMAGE: $1"
           [ "$FAIL_ON" = critical-high ] && exit 1
-          echo "### \`$IMAGE\`: **$1, no result**" >> "$GITHUB_STEP_SUMMARY"
+          echo "### \`$IMAGE\`: **$1, no result**" >> "$summary_file"
           echo "result=$(jq -nc --arg image "$IMAGE" --arg e "$1" '{image: $image, error: $e}')" >> "$GITHUB_OUTPUT"
           exit 0
         }
@@ -61,7 +68,7 @@ runs:
         docker run --rm "${sock[@]}" "$GRYPE" "docker:$IMAGE" -o json -q > "$out/grype.json" || scan_failed "grype failed"
 
         # Scanners miss a Node.js copied in from an official node image, so ask the binary itself.
-        node=$(docker run --rm --platform linux/amd64 --entrypoint sh "$IMAGE" -c 'command -v node >/dev/null && node -v || true' 2>/dev/null || true)
+        node=$(docker run --rm --platform linux/amd64 --entrypoint sh "$IMAGE" -c 'command -v node >/dev/null && node -v || true' 2>/dev/null | grep -m1 -E '^v[0-9]' || true)
 
         jq -n --slurpfile t "$out/trivy.json" --slurpfile g "$out/grype.json" \
           --arg image "$IMAGE" --arg node "${node:-none}" '
@@ -89,7 +96,12 @@ runs:
              critical_ids: $crit,
              os: (($t[0].Metadata.OS.Family // "?") + " " + ($t[0].Metadata.OS.Name // "")),
              eol: ($t[0].Metadata.OS.EOSL // false),
-             node: $node}' > "$out/result.json"
+             node: $node,
+             # Per package: upgrade to this and these CVEs go away. Feeds the nightly fix list.
+             fixes: ((tv + gv) | unique_by(.id + .pkg) | group_by(.pkg)
+                     | map({pkg: .[0].pkg, ver: .[0].ver, fix: (map(.fix | split(",")[] | ltrimstr(" ")) | max_by([scan("[0-9]+") | tonumber])),
+                            cves: length, critical: map(select(.sev == "CRITICAL")) | length})
+                     | sort_by(-.critical, -.cves) | .[:15])}' > "$out/result.json"
 
         r="$out/result.json"
         {
@@ -109,7 +121,7 @@ runs:
             echo "</details>"
           fi
           echo
-        } >> "$GITHUB_STEP_SUMMARY"
+        } >> "$summary_file"
 
         echo "result=$(jq -c 'del(.findings)' "$r")" >> "$GITHUB_OUTPUT"
 
