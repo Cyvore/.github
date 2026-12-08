@@ -100,8 +100,10 @@ runs:
              # Per package: upgrade to this and these CVEs go away. Feeds the nightly fix list.
              fixes: ((tv + gv) | unique_by(.id + .pkg) | group_by(.pkg)
                      | map({pkg: .[0].pkg, ver: .[0].ver, fix: (map(.fix | split(",")[] | ltrimstr(" ")) | max_by([scan("[0-9]+") | tonumber])),
-                            cves: length, critical: map(select(.sev == "CRITICAL")) | length})
-                     | sort_by(-.critical, -.cves) | .[:15])}' > "$out/result.json"
+                            cves: length, critical_ids: map(select(.sev == "CRITICAL") | .id) | unique}
+                            | .critical = (.critical_ids | length))
+                     # Every package with a critical, then the top few by count.
+                     | sort_by(-.critical, -.cves) | map(select(.critical > 0)) + (map(select(.critical == 0))[:10]))}' > "$out/result.json"
 
         r="$out/result.json"
         {
