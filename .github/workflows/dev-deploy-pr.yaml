@@ -8,7 +8,7 @@ on:
   workflow_call:
     inputs:
       key:
-        description: Image tag key under tags in helm's deploy/envs/dev.yaml, e.g. pipeliner or attendeeAdapter.
+        description: Image tag key under tags in helm's deploy/dev/dev.yaml, e.g. pipeliner or attendeeAdapter.
         type: string
         required: true
       tag:
@@ -46,15 +46,18 @@ jobs:
           LABEL: dev-deploy
         run: |
           set -euo pipefail
-          # deploy/envs/dev.yaml since the helm reorg (CYVD-3423); v3/envs/dev.yaml on refs from before it.
+          # The dev env file has moved over time: deploy/dev/dev.yaml now (one folder per AWS
+          # account), deploy/envs/dev.yaml and v3/envs/dev.yaml on older refs. Use the first that exists.
           env_file() {
-            if gh api "repos/Cyvore/helm/contents/deploy/envs/dev.yaml?ref=$1" --silent 2>"$RUNNER_TEMP/err"; then
-              echo deploy/envs/dev.yaml
-            elif grep -q 'HTTP 404' "$RUNNER_TEMP/err"; then
-              echo v3/envs/dev.yaml
-            else
-              cat "$RUNNER_TEMP/err" >&2; return 1
-            fi
+            local f
+            for f in deploy/dev/dev.yaml deploy/envs/dev.yaml v3/envs/dev.yaml; do
+              if gh api "repos/Cyvore/helm/contents/$f?ref=$1" --silent 2>"$RUNNER_TEMP/err"; then
+                echo "$f"; return 0
+              elif ! grep -q 'HTTP 404' "$RUNNER_TEMP/err"; then
+                cat "$RUNNER_TEMP/err" >&2; return 1
+              fi
+            done
+            echo "no dev env file found in helm at $1" >&2; return 1
           }
           repo="${GITHUB_REPOSITORY#*/}"
           # The helm Jira check needs a key: take the one on the commit being deployed.
