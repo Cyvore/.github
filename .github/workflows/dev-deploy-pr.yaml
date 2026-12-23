@@ -1,7 +1,8 @@
 name: Dev deploy PR
 
 # Points one image tag in helm's dev env file at a freshly built dev image. All dev builds go into
-# one open helm PR (label dev-deploy) until someone merges it, then Syncs in Argo.
+# one open helm PR (label dev-deploy). Once helm's checks pass, the PR merges itself (dev file only);
+# then someone Syncs the dev app in Argo. A failed check leaves the PR open for a person.
 # Called by release-please.yaml (Run workflow from develop) and by repos with their own dev build.
 
 on:
@@ -66,20 +67,25 @@ jobs:
           ticket="${ticket:-CYVD-3327}"
 
           gh label create "$LABEL" --repo Cyvore/helm --color 0E8A16 --description "Batched dev image bumps" >/dev/null 2>&1 || true
-          open=$(gh pr list --repo Cyvore/helm --label "$LABEL" --state open --json url,headRefName --jq '.[0] // empty')
-          if [ -n "$open" ]; then
-            url=$(echo "$open" | jq -r .url)
-            branch=$(echo "$open" | jq -r .headRefName)
-          else
-            url=""
-            branch="dev-deploy/$(date -u +%Y%m%d-%H%M%S)-${repo}"
-            gh api -X POST repos/Cyvore/helm/git/refs -f ref="refs/heads/$branch" \
-              -f sha="$(gh api repos/Cyvore/helm/git/ref/heads/main --jq .object.sha)" --silent
-          fi
+          resolve_branch() {
+            local open
+            open=$(gh pr list --repo Cyvore/helm --label "$LABEL" --state open --json url,headRefName --jq '.[0] // empty')
+            if [ -n "$open" ]; then
+              url=$(echo "$open" | jq -r .url)
+              branch=$(echo "$open" | jq -r .headRefName)
+            else
+              url=""
+              branch="dev-deploy/$(date -u +%Y%m%d-%H%M%S)-${repo}"
+              gh api -X POST repos/Cyvore/helm/git/refs -f ref="refs/heads/$branch" \
+                -f sha="$(gh api repos/Cyvore/helm/git/ref/heads/main --jq .object.sha)" --silent
+            fi
+          }
+          resolve_branch
 
           FILE=$(env_file "$branch")
 
           # Builds from different repos can land at once: a stale sha gets a 409, so re-read and retry.
+          # A push to a branch whose PR just merged (and was deleted) fails too: find the open PR again.
           for i in 1 2 3 4 5; do
             cur=$(gh api "repos/Cyvore/helm/contents/$FILE?ref=$branch")
             old=$(echo "$cur" | jq -r .content | base64 -d)
@@ -90,6 +96,7 @@ jobs:
               && break
             [ "$i" = 5 ] && { echo "::error::Couldn't update $FILE on $branch"; exit 1; }
             sleep $((RANDOM % 5 + 2))
+            resolve_branch
           done
 
           # Title and body list every tag this PR changes vs main.
@@ -104,7 +111,8 @@ jobs:
 
           $(echo "$changes" | awk '{print "- `tags."$1"`: `"$2"` → `"$3"`"}')
 
-          Approve + merge, then **Sync the dev app in Argo** (no auto-sync)."
+          Merges itself once helm's checks pass, then **Sync the dev app in Argo** (no auto-sync)."
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
 
           if [ -z "$url" ]; then
             url=$(gh pr create --repo Cyvore/helm --base main --head "$branch" --label "$LABEL" --title "$title" --body "$body")
@@ -117,7 +125,52 @@ jobs:
           echo "url=$url" >> "$GITHUB_OUTPUT"
           {
             echo "### Dev build ${TAG} added to ${url}"
-            echo "1. Approve + merge it (other dev builds may be in it too)"
-            echo "2. Sync the dev app in Argo"
+            echo "It merges itself once helm's checks pass (other dev builds may be in it too)."
           } >> "$GITHUB_STEP_SUMMARY"
           echo "::notice::Deploy PR: $url"
+
+      - name: Merge it once helm's checks pass
+        env:
+          GH_TOKEN: ${{ steps.helm-token.outputs.token }}
+          URL: ${{ steps.pr.outputs.url }}
+          BRANCH: ${{ steps.pr.outputs.branch }}
+          KEY: ${{ inputs.key }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          n="${URL##*/}"
+          # Only a PR that changes nothing but the dev env file merges itself.
+          files=$(gh api "repos/Cyvore/helm/pulls/$n/files" --jq '.[].filename' | sort -u)
+          if [ "$files" != "deploy/dev/dev.yaml" ]; then
+            echo "::warning::$URL changes more than deploy/dev/dev.yaml ($files); leaving it for a person."; exit 0
+          fi
+          sha=$(gh api "repos/Cyvore/helm/pulls/$n" --jq .head.sha)
+
+          # Wait for every check on this commit (up to 20 min). Checks can take a moment to appear.
+          for i in $(seq 1 80); do
+            sleep 15
+            runs=$(gh api "repos/Cyvore/helm/commits/$sha/check-runs?per_page=100" --jq '.check_runs')
+            total=$(echo "$runs" | jq length)
+            pending=$(echo "$runs" | jq '[.[] | select(.status != "completed")] | length')
+            failed=$(echo "$runs" | jq -r '[.[] | select(.status == "completed" and (.conclusion | IN("success","skipped","neutral") | not)) | .name] | join(", ")')
+            [ -n "$failed" ] && { echo "::warning::Checks failed on $URL ($failed); leaving it open for a person."; exit 0; }
+            [ "$total" -gt 0 ] && [ "$pending" = 0 ] && [ "$i" -ge 3 ] && break
+            [ "$i" = 80 ] && { echo "::warning::Checks still running on $URL after 20 min; leaving it open."; exit 0; }
+          done
+
+          # Merge only the commit we checked: if another build pushed meanwhile, its own run merges.
+          if gh api -X PUT "repos/Cyvore/helm/pulls/$n/merge" -f merge_method=squash -f sha="$sha" --silent 2>"$RUNNER_TEMP/merge.err"; then
+            gh api -X DELETE "repos/Cyvore/helm/git/refs/heads/$BRANCH" --silent || true
+            echo "::notice::Merged $URL. Sync the dev app in Argo."
+            echo "Merged. **Sync the dev app in Argo.**" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Not merged here ($(cat "$RUNNER_TEMP/merge.err")); a newer build's run merges it."
+          fi
+
+          # Whoever merged, this build's tag must now be on main, or someone has to look.
+          sleep 5
+          if gh api "repos/Cyvore/helm/pulls/$n" --jq .merged | grep -q true; then
+            onmain=$(gh api "repos/Cyvore/helm/contents/deploy/dev/dev.yaml?ref=main" --jq .content | base64 -d \
+              | sed -nE "s|^  ${KEY}: \"([^\"]*)\".*|\1|p")
+            [ "$onmain" = "$TAG" ] || echo "::error::$URL merged but main has tags.$KEY=$onmain, not $TAG. Re-run this build."
+          fi
