@@ -159,12 +159,18 @@ jobs:
           done
 
           # Merge only the commit we checked: if another build pushed meanwhile, its own run merges.
-          if gh api -X PUT "repos/Cyvore/helm/pulls/$n/merge" -f merge_method=squash -f sha="$sha" --silent 2>"$RUNNER_TEMP/merge.err"; then
+          # A merge commit, because the org's main protection rule allows no other method.
+          if gh api -X PUT "repos/Cyvore/helm/pulls/$n/merge" -f merge_method=merge -f sha="$sha" --silent 2>"$RUNNER_TEMP/merge.err"; then
             gh api -X DELETE "repos/Cyvore/helm/git/refs/heads/$BRANCH" --silent || true
             echo "::notice::Merged $URL. Sync the dev app in Argo."
             echo "Merged. **Sync the dev app in Argo.**" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "Not merged here ($(cat "$RUNNER_TEMP/merge.err")); a newer build's run merges it."
+            err=$(cat "$RUNNER_TEMP/merge.err")
+            now=$(gh api "repos/Cyvore/helm/pulls/$n" --jq '"\(.merged) \(.head.sha)"')
+            if [ "$now" = "false $sha" ]; then
+              echo "::error::Checks passed but GitHub refused to merge $URL ($err). Merge it by hand."; exit 1
+            fi
+            echo "Not merged here ($err); a person or a newer build's run merges it."
           fi
 
           # Whoever merged, this build's tag must now be on main, or someone has to look.
